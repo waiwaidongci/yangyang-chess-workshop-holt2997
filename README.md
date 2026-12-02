@@ -48,6 +48,28 @@ curl --fail http://127.0.0.1:18282/api/auth/login \
 按 `classroom` 返回分组数量和复核数，可把 `group_totals` 中的键传给 `group` 取得组内分页。各组同时汇总 `reserved_boards`。
 响应包含原始观测批次 SHA-256，便于下游追踪。
 
+## 两班分班备课与签收
+
+在获批运行（`run`）之上，把合班预测拆成初学班和进阶班两份备课单，两班分开签收。合班预测只作总数，各班按自己的签到记录单独拟合。
+
+- **总数取合班预测**：六周窗口直接取获批运行已发布的 `expected_attendance`（四舍五入为整数），不另行加宽。
+- **回测上下界**：每班用同一阻尼 Holt 参数做三次六周留出回测，取全部带符号残差（实际减拟合）的最小值和最大值作为该班的回测误差下界与上界；回测平均绝对误差记为 `backtest_mae`。
+- **按总数凑班**：未签班的人数只能落在 `floor(预测+下界)` 与 `ceil(预测+上界)` 之间，且始终包含该班的点预测取整值。某周两班人数之和必须等于当周总数。
+- **凑法优先**：若有多种凑法，先让回测更准（`backtest_mae` 更小）的班少挪，再依次比较其余班的人数移动量，最后取较小人数，故回测更准的班被调整得最少。
+- **换版沿用**：同一周次链（`chain_id`）可重算新版本（`version` +1）。新版沿用链上已签班的人数（`source=signed`），只重排未签班；就绪的新版把上一版置为 `superseded`，已签班的回执不变，仍指向最初确认的版本。
+- **凑不齐即暂停**：任一周无法在上下界内凑出新总数，或两班都已签但和数与新总数不符，该周记 `paused`，整版 `state=paused`。暂停版不替换在用版本，故在用版的签收仍有效；签收暂停版返回 `409 handoff_paused`。退回签收或重算出就绪版本后再安排。
+- **分开签收**：`POST /api/split-plans/{id}/signoffs` 每次只签一个班（`class_key`）。同一班在整条链上至多一条回执；重试用同一 `Idempotency-Key` 或换 key 均返回原回执，不会重复签收。
+- **换版与签收并发**：建版与签收在同一把事务级咨询锁（`SPLIT_LOCK`）上串行。签收在确认时重读链内在用版本，只对确认时生效的版本签收；若期间已出新版则返回 `409 plan_superseded`，重试仍拿原回执。
+- **按周回读**：`GET /api/split-plans/{id}/weeks` 逐周回读两班人数、点预测、回测上下界与 `backtest_mae`、班级批次 SHA-256、`source` 与签收状态；`signoffs` 列出整条链上各版回执及其确认版本。
+
+| 方法 | 路径 | 权限 | 作用 |
+|---|---|---|---|
+| POST | `/api/split-plans` | analyst | 建分班方案（带 `Idempotency-Key`，可传 `chain_id` 出下一版） |
+| GET | `/api/split-plans` | 登录 | 分页列出（可按 `chain_id` 筛） |
+| GET | `/api/split-plans/{id}` | 登录 | 方案详情，含六周明细、`paused_slots` 与链上签收 |
+| GET | `/api/split-plans/{id}/weeks` | 登录 | 按周回读分班人数、回测与签收依据 |
+| POST | `/api/split-plans/{id}/signoffs` | reviewer | 按班签收，重试返回原回执 |
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -57,7 +79,14 @@ curl --fail http://127.0.0.1:18282/api/auth/login \
 | `slot` | 0–10000 |
 | `attendance` | 0–150 |
 
-调优字段为 `damping`。可查阅 `backend/src/domain/algorithm.py` 中的拟合、指标和导出字段。`fixture.py` 固定模拟数据随机种子，作业保存输入哈希及算法参数。演示数据用于验证代码和交接流程，门槛为该模拟团队的验收设置。
+调优字段为 `damping`。可查阅 `backend/src/domain/algorithm.py` 中的拟合、指标和导出字段。`fixture.py` 固定模拟数据随机种子，作业保存输入哈希及算法参数。演示数据用于验证代码和交接流程，门槛为该模拟团队的验收设置。两班分班备课与签收的纯计算在 `backend/src/domain/split.py`。
+
+纯领域测试无需数据库：`cd backend && python -m pytest tests/test_split_domain.py`。含存储层的工作流、并发与按周回读测试需可用的 PostgreSQL，并把 `SPLIT_TEST_DATABASE_URL` 指向一次性数据库（测试会重建 `public` schema）：
+
+```bash
+cd backend
+SPLIT_TEST_DATABASE_URL=postgresql://lab:lab@127.0.0.1:17782/lab python -m pytest tests/ -q
+```
 
 ## 源码
 
